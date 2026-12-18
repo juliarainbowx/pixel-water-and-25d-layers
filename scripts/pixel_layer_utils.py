@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Reusable zero-PIL/FreeType toolkit for Witchbrook-grade pixel water & 2.5D scene layers.
+"""Local tools for pixel water and 2.5D scene layers.
 
 Library functions:
-  - load_rgb / save_png (via ImageMagick `magick` raw RGB/RGBA piping)
+  - load_rgb / save_png (Pillow, with the original ImageMagick fallback)
   - point_in_poly / in_ellipse / rgb_at / bayer2
   - edt_2d (crash-proof guarded Felzenszwalb O(W*H) Euclidean Distance Transform)
   - flood_bg_extract / close_mask (1px-accurate perimeter flood-fill occluder extraction)
@@ -22,6 +22,11 @@ import shutil
 import subprocess
 import sys
 from typing import Callable
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 
 DEFAULT_W, DEFAULT_H = 640, 360
 
@@ -48,10 +53,21 @@ def _magick_bin() -> str:
     for cand in ("/opt/homebrew/bin/magick", "/usr/local/bin/magick"):
         if Path(cand).exists():
             return cand
-    raise RuntimeError("ImageMagick `magick` binary not found in PATH.")
+    raise RuntimeError("Install Pillow or provide ImageMagick's magick executable.")
+
+
+def _read_layer(path, w, h, mode):
+    with Image.open(path) as layer:
+        if layer.size != (w, h):
+            raise ValueError(f"{path}: expected {w}x{h}, got {layer.size}")
+        if mode == "RGBA" and "A" not in layer.getbands() and "transparency" not in layer.info:
+            raise ValueError(f"{path}: depth data requires an alpha mask")
+        return bytearray(layer.convert(mode).tobytes())
 
 
 def load_rgb(path: Path | str, w: int = DEFAULT_W, h: int = DEFAULT_H) -> bytearray:
+    if Image is not None:
+        return _read_layer(path, w, h, "RGB")
     raw = subprocess.check_output([_magick_bin(), str(path), "-depth", "8", "rgb:-"])
     expected = w * h * 3
     if len(raw) != expected:
@@ -60,6 +76,8 @@ def load_rgb(path: Path | str, w: int = DEFAULT_W, h: int = DEFAULT_H) -> bytear
 
 
 def load_rgba(path: Path | str, w: int = DEFAULT_W, h: int = DEFAULT_H) -> bytearray:
+    if Image is not None:
+        return _read_layer(path, w, h, "RGBA")
     raw = subprocess.check_output([_magick_bin(), str(path), "-depth", "8", "rgba:-"])
     expected = w * h * 4
     if len(raw) != expected:
@@ -237,6 +255,14 @@ def extract_walk_polygons(
 
 
 def save_png(buf: bytes | bytearray, w: int, h: int, channels: int, out_path: Path | str, scale: int = 1) -> None:
+    if channels not in (3, 4) or len(buf) != w * h * channels or scale < 1:
+        raise ValueError("Expected a complete RGB or RGBA layer and positive scale")
+    if Image is not None:
+        layer = Image.frombytes("RGBA" if channels == 4 else "RGB", (w, h), bytes(buf))
+        if scale > 1:
+            layer = layer.resize((w * scale, h * scale), Image.Resampling.NEAREST)
+        layer.save(out_path, format="PNG")
+        return
     fmt = "rgba:-" if channels == 4 else "rgb:-"
     cmd = [_magick_bin(), "-size", f"{w}x{h}", "-depth", "8", fmt]
     if scale > 1:
